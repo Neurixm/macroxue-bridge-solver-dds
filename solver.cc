@@ -538,12 +538,14 @@ class Cache {
 
   Cache(const char* name, int bits)
       : cache_name(name), bits(bits), size(1 << bits), entries(new Entry[size]) {
+    for (int i = 0; i < size; ++i) entries[i].Reset(0);
     Reset();
   }
 
   void Reset() {
     load_count = lookups = lookup_probes = hits = updates = update_probes = overwrites = 0;
-    for (int i = 0; i < size; ++i) entries[i].Reset(0);
+    for (int index : occupied) entries[index].Reset(0);
+    occupied.clear();
   }
 
   void ShowStatistics() const {
@@ -600,6 +602,7 @@ class Cache {
         return &entry;
       }
       if (entry.hash == 0) {
+        occupied.push_back(int(&entry - entries.get()));
         ++load_count;
         entry.Reset(hash);
         return &entry;
@@ -609,7 +612,12 @@ class Cache {
   }
 
  private:
+  // Consecutive sampled deals usually touch a tiny fraction of the
+  // table. Remember each newly occupied slot, including after rehash.
+  std::vector<int> occupied;
+
   void Resize() {
+    occupied.clear();
     auto old_entries = std::move(entries);
     int old_size = size;
 
@@ -628,6 +636,7 @@ class Cache {
       for (int d = 0;; ++d) {
         Entry& entry = entries[(index + d) & (size - 1)];
         if (entry.hash == 0) {
+          occupied.push_back(int(&entry - entries.get()));
           old_entries[i].MoveTo(entry);
           ++load_count;
           break;
@@ -2357,6 +2366,23 @@ Position GetPosition(const Deal& deal, int trump, int lead_seat,
   Hands hands = ToHands(deal);
   assert(played_cards.size() < size_t(4 * hands.num_tricks()));
   return PlaySequence(hands, trump, lead_seat, played_cards).GetPosition();
+}
+
+int SolvePosition(const uint64_t masks[NUM_SEATS], int trump, int lead_seat,
+                  const std::vector<int>& partial_trick) {
+  Hands hands;
+  for (int seat = 0; seat < NUM_SEATS; ++seat) hands[seat] = Cards(masks[seat]);
+  if (!hands.num_tricks()) return 0;
+  UseCaches(hands, trump);
+  const int guess = GuessTricks(hands, trump);
+  if (!partial_trick.empty()) {
+    // Force the last played card, then search once from the next actor.
+    std::vector<int> prefix(partial_trick.begin(), partial_trick.end() - 1);
+    return PlaySequence(hands, trump, lead_seat, prefix).SolvePlay(partial_trick.back(), guess);
+  }
+  MinMax game(hands, trump, lead_seat);
+  return MemoryEnhancedTestDriver([&game](int beta) { return game.Search(beta); },
+                                  hands.num_tricks(), guess);
 }
 
 int SolvePlay(const Deal& deal, int trump, int lead_seat, const std::vector<int>& played_cards,

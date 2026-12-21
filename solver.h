@@ -4,6 +4,7 @@
 #ifndef SOLVER_H
 #define SOLVER_H
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -80,6 +81,13 @@ struct Position {
 };
 Position GetPosition(const Deal& deal, int trump, int lead_seat,
                      const std::vector<int>& played_cards);
+
+// Fast path for callers with a validated position. Each W/N/E/S mask
+// uses bit CardOf(suit, rank) and includes the cards in the partial trick.
+// There must be equal hand sizes and 0..3 legal played cards in lead order.
+// Returns optimal N/S tricks including the partial trick.
+int SolvePosition(const uint64_t masks[NUM_SEATS], int trump, int lead_seat,
+                  const std::vector<int>& partial_trick);
 
 // The N/S tricks at the end of the deal when both sides play their best after
 // `played_cards`, which has at least one card. The search starts at
