@@ -2426,6 +2426,12 @@ void UsePositionCaches(const Hands& hands, int trump) {
 }
 }  // namespace
 
+void PreparePositionCache(const uint64_t masks[NUM_SEATS], int trump) {
+  Hands hands;
+  for (int seat = 0; seat < NUM_SEATS; ++seat) hands[seat] = Cards(masks[seat]);
+  UsePositionCaches(hands, trump);
+}
+
 int SolvePosition(const uint64_t masks[NUM_SEATS], int trump, int lead_seat,
                   const std::vector<int>& partial_trick) {
   Hands hands;

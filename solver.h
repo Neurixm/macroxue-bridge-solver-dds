@@ -82,6 +82,10 @@ struct Position {
 Position GetPosition(const Deal& deal, int trump, int lead_seat,
                      const std::vector<int>& played_cards);
 
+// Reserve a cache for descendants of this validated trick-start position.
+// Same masks and serialization requirements as SolvePosition. No search.
+void PreparePositionCache(const uint64_t masks[NUM_SEATS], int trump);
+
 // Fast path for callers with a validated position. Each W/N/E/S mask
 // uses bit CardOf(suit, rank) and includes the cards in the partial trick.
 // There must be equal hand sizes and 0..3 legal played cards in lead order.
