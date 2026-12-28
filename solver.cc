@@ -128,6 +128,28 @@ int BitSize(T v) {
   return sizeof(v) * 8;
 }
 
+#if !defined(__BMI2__) && !(defined(__EMSCRIPTEN__) && !defined(__wasm_simd128__))
+// Without hardware bit extraction, compact a 13-rank suit in two chunks.
+// The number of surviving ranks in the low chunk sets the join point.
+struct SuitBits {
+  uint8_t packed[128][128]{};
+  uint8_t expanded[128][128]{};
+  uint8_t width[128]{};
+
+  SuitBits() {
+    for (unsigned mask = 1; mask < 128; ++mask) {
+      width[mask] = width[mask >> 1] + (mask & 1);
+      for (unsigned bits = 0; bits < 128; ++bits) {
+        const unsigned low = bits & mask & 1;
+        packed[mask][bits] = (packed[mask >> 1][bits >> 1] << (mask & 1)) | low;
+        expanded[mask][bits] = (expanded[mask >> 1][bits >> (mask & 1)] << 1) | low;
+      }
+    }
+  }
+};
+static const SuitBits suit_bits;
+#endif
+
 template <int STAGES = 6>
 uint64_t PackBits(uint64_t source, uint64_t mask) {
 #ifdef __BMI2__
@@ -144,8 +166,12 @@ uint64_t PackBits(uint64_t source, uint64_t mask) {
     if (source & mask & -mask) packed |= bit;
   return packed;
 #else
-  // Branchless bit compress (Hacker's Delight 7-4). 4 stages covers a
-  // suit-local mask (SUIT_SPAN <= 16), 6 the full 64-bit deck.
+  if constexpr (STAGES == 4) {
+    CHECK((source | mask) < (1U << NUM_RANKS));
+    return suit_bits.packed[mask & 127][source & 127] |
+           (suit_bits.packed[mask >> 7][source >> 7] << suit_bits.width[mask & 127]);
+  }
+  // Branchless bit compress (Hacker's Delight 7-4) for the full deck.
   source &= mask;
   uint64_t mk = ~mask << 1;
   for (int i = 0; i < STAGES; ++i) {
@@ -183,6 +209,12 @@ uint64_t UnpackBits(uint64_t source, uint64_t mask) {
     }
   return unpacked;
 #else
+  if constexpr (STAGES == 4) {
+    CHECK((source | mask) < (1U << NUM_RANKS));
+    const unsigned high = (source >> suit_bits.width[mask & 127]) & 127;
+    return suit_bits.expanded[mask & 127][source & 127] |
+           (suit_bits.expanded[mask >> 7][high] << 7);
+  }
   uint64_t mv[STAGES], mask0 = mask, mk = ~mask << 1;
   for (int i = 0; i < STAGES; ++i) {
     uint64_t mp = mk ^ (mk << 1);
@@ -207,8 +239,7 @@ uint64_t UnpackBits(uint64_t source, uint64_t mask) {
 
 // True where PackBits/UnpackBits don't care about a mask's absolute
 // position (pext/pdep, and the wasm bit-loop fallback) -- so callers can
-// skip the shift-to-suit-local-range dance the branchless STAGES<6 path
-// needs.
+// skip shifting into the local range required by the suit tables.
 #if defined(__BMI2__) || (defined(__EMSCRIPTEN__) && !defined(__wasm_simd128__))
 #define POSITION_INDEPENDENT_BITS 1
 #endif
@@ -267,10 +298,13 @@ class Cards {
   }
 
   int Points() const {
-    int points = 0;
-    for (int card : *this)
-      if (RankOf(card) > TEN) points += RankOf(card) - TEN;
-    return points;
+    // Each suit starts with ace, king, queen and jack in consecutive bits.
+    constexpr uint64_t aces = 0x0001000100010001ULL;
+    static_assert(SUIT_SPAN == 16);
+    return 4 * __builtin_popcountll(bits & aces) +
+           3 * __builtin_popcountll(bits & (aces << 1)) +
+           2 * __builtin_popcountll(bits & (aces << 2)) +
+               __builtin_popcountll(bits & (aces << 3));
   }
 
   void Show() const {
@@ -572,6 +606,10 @@ class Cache {
   HashT Hash(uint64_t value) const {
     // When HashT is narrower than 64 bits, keep the high-entropy top bits.
     return HashT((value * 0x9b8b4567327b23c7ULL) >> (64 - BitSize(HashT(0))));
+  }
+
+  void Prefetch(HashT hash) const {
+    __builtin_prefetch(&entries[hash >> (BitSize(hash) - bits)]);
   }
 
   const Entry* Lookup(HashT hash) const {
@@ -1218,12 +1256,25 @@ class Play {
   typedef std::pair<int, Cards> Result;  // NS tricks and rank winners
 
   Result Search(int beta) {
-    if (!TrickStarting()) {
-      ns_tricks_won = PreviousPlay().ns_tricks_won;
-      seat_to_play = PreviousPlay().NextSeat();
-      return EvaluatePlayableCards(beta);
+    // A partial trick can enter at any seat. Dispatch once, then pass the
+    // known position through recursive calls until the next trick starts.
+    switch (depth & 3) {
+      case 0: return SearchWithCache(beta);
+      case 1: return SearchAt<1>(beta);
+      case 2: return SearchAt<2>(beta);
+      default: return SearchAt<3>(beta);
     }
-    return SearchWithCache(beta);
+  }
+
+  template <int pos>
+  Result SearchAt(int beta) {
+    CHECK(pos == (depth & 3));
+    if constexpr (pos == 0) {
+      return SearchWithCache(beta);
+    }
+    ns_tricks_won = PreviousPlay().ns_tricks_won;
+    seat_to_play = PreviousPlay().NextSeat();
+    return EvaluatePlayableCards<pos>(beta);
   }
 
   // Split out so non-trick-start calls skip this large frame's prologue. Only
@@ -1249,9 +1300,10 @@ class Play {
 
     trick->all_cards = hands.all_cards();
     ComputeShape();
-    trick->ComputeRelativeHands(depth, hands);
-
     const auto shape_hash = common_bounds_cache.Hash(trick->shape.Value());
+    // Overlap the first bounds-table fetch with the relative-rank conversion.
+    common_bounds_cache.Prefetch(shape_hash);
+    trick->ComputeRelativeHands(depth, hands);
     auto* shape_entry = common_bounds_cache.Lookup(shape_hash);
     if (shape_entry) {
       auto pattern = Pattern::Lookup(shape_entry->patterns[seat_to_play], trick->relative_hands,
@@ -1321,7 +1373,7 @@ class Play {
     ns_tricks = SureTrickCutoff(beta, other_tricks, !NsToPlay(), /*leading=*/false);
     if (ns_tricks >= 0) return {ns_tricks, other_rank_winners};
 
-    return EvaluatePlayableCards(beta);
+    return EvaluatePlayableCards<0>(beta);
   }
 
   int SureTrickCutoff(int beta, int sure_tricks, bool for_ns, bool leading) const {
@@ -1400,10 +1452,11 @@ class Play {
     return -1;
   }
 
+  template <int pos>
   Result EvaluatePlayableCards(int beta) {
     STATS(++stats[depth].num_visits);
     ordered_cards.Reset();
-    auto playable_cards = GetPlayableCards();
+    auto playable_cards = GetPlayableCards<pos>();
     VERBOSE(printf("%2d: all %lx playable %lx\n", depth, hands.all_cards().Value(),
                    playable_cards.Value()));
     // One choice (a single card, or equivalent cards in one suit): skip the cutoff cache.
@@ -1411,15 +1464,15 @@ class Play {
     if (SuitOf(top) == SuitOf(bottom) &&
         trick->all_cards.Slice(top, bottom + 1) == playable_cards) {
       STATS(++stats[depth].num_branches);
-      PlayCard(top);
+      PlayCard<pos>(top);
       VERBOSE(ShowTricks(beta, 0, true));
-      auto [ns_tricks, rank_winners] = NextPlay().Search(beta);
-      if (TrickEnding()) rank_winners.Add(GetTrickRankWinner());
+      auto [ns_tricks, rank_winners] = NextPlay().SearchAt<(pos + 1) % 4>(beta);
+      if (TrickEnding<pos>()) rank_winners.Add(GetTrickRankWinner());
       VERBOSE(ShowTricks(beta, ns_tricks, false));
       UnplayCard();
       return {ns_tricks, rank_winners};
     }
-    const auto cutoff_hash = cutoff_cache.Hash(BuildCutoffIndex(beta));
+    const auto cutoff_hash = cutoff_cache.Hash(BuildCutoffIndex<pos>(beta));
     int cutoff_card = LookupCutoffCard(cutoff_hash);
     if (playable_cards.Include(cutoff_card)) {
       VERBOSE(printf("%2d: use cutoff %s\n", depth, NameOf(cutoff_card)));
@@ -1427,7 +1480,7 @@ class Play {
       playable_cards.Remove(cutoff_card);
     } else {
       STATS(stats[depth].num_cutoff_collisions += (cutoff_card != CARD_END));
-      OrderCards(playable_cards, beta);
+      OrderCards<pos>(playable_cards, beta);
       playable_cards = Cards();
     }
 
@@ -1442,10 +1495,10 @@ class Play {
           !trick->IsEquivalent(card, tried_cards.Suit(suit), hands[seat_to_play])) {
         STATS(++stats[depth].num_branches);
         STATS(++num_branches);
-        PlayCard(card);
+        PlayCard<pos>(card);
         VERBOSE(ShowTricks(beta, 0, true));
-        auto [branch_ns_tricks, branch_rank_winners] = NextPlay().Search(beta);
-        if (TrickEnding()) branch_rank_winners.Add(GetTrickRankWinner());
+        auto [branch_ns_tricks, branch_rank_winners] = NextPlay().SearchAt<(pos + 1) % 4>(beta);
+        if (TrickEnding<pos>()) branch_rank_winners.Add(GetTrickRankWinner());
         VERBOSE(ShowTricks(beta, branch_ns_tricks, false));
         UnplayCard();
 
@@ -1475,7 +1528,7 @@ class Play {
       }
       tried_cards.Add(card);
       if (playable_cards) {
-        OrderCards(playable_cards, beta);
+        OrderCards<pos>(playable_cards, beta);
         playable_cards = Cards();
       }
     }
@@ -1578,13 +1631,14 @@ class Play {
     ordered_cards.AddCards(playable_cards);
   }
 
+  template <int pos = -1>
   void OrderCards(Cards playable_cards, int beta) {
     CHECK(playable_cards);
     if (playable_cards.Size() == 1) {
       ordered_cards.AddCard(playable_cards.Top());
       return;
     }
-    if (TrickStarting()) {  // lead
+    if (TrickStarting<pos>()) {  // lead
       const int start = ordered_cards.Size();
       trump == NOTRUMP ? Lead<false>(playable_cards) : Lead<true>(playable_cards);
       if (hands.num_tricks() >= 12) PromoteProbedLeads(start, beta);
@@ -1598,11 +1652,11 @@ class Play {
       if (!WinOver(playable_cards.Top(), winning_card))
         return ordered_cards.AddReversedCards(playable_cards);
       if (winning_seat == Partner() &&
-          (TrickEnding() || !lho_suit || HigherRank(winning_card, lho_suit.Top()) ||
+          (TrickEnding<pos>() || !lho_suit || HigherRank(winning_card, lho_suit.Top()) ||
            lho_suit.Slice(0, winning_card) == lho_suit.Slice(0, playable_cards.Top())))
         // Partner can win or force LHO's winner.
         return ordered_cards.AddReversedCards(playable_cards);
-      if (SecondSeat() && pd_suit && HigherRank(pd_suit.Top(), winning_card)) {
+      if (SecondSeat<pos>() && pd_suit && HigherRank(pd_suit.Top(), winning_card)) {
         if (lho_suit && HigherRank(lho_suit.Top(), pd_suit.Union(playable_cards).Top()) &&
             lho_suit.Slice(0, pd_suit.Top()) == lho_suit.Slice(0, playable_cards.Top()))
           // Play low as LHO may play a winner to prevent partner from winning.
@@ -1612,7 +1666,7 @@ class Play {
           return ordered_cards.AddReversedCards(playable_cards);
       }
       auto higher_cards = playable_cards.Slice(0, winning_card);
-      if (TrickEnding() || !lho_suit || HigherRank(higher_cards.Bottom(), lho_suit.Top()))
+      if (TrickEnding<pos>() || !lho_suit || HigherRank(higher_cards.Bottom(), lho_suit.Top()))
         ordered_cards.AddReversedCards(higher_cards);
       else
         ordered_cards.AddCards(higher_cards);
@@ -1620,7 +1674,7 @@ class Play {
     }
     if (trump != NOTRUMP && playable_cards.Suit(trump)) {  // ruff
       if (winning_seat == Partner() &&
-          (TrickEnding() || (lho_suit && WinOver(winning_card, lho_suit.Top())))) {
+          (TrickEnding<pos>() || (lho_suit && WinOver(winning_card, lho_suit.Top())))) {
         // Partner can win.
       } else {
         Cards my_trumps = playable_cards.Suit(trump);
@@ -1630,7 +1684,7 @@ class Play {
             ordered_cards.AddReversedCards(higher_trumps);
             playable_cards.Remove(higher_trumps);
           }
-        } else if (TrickEnding() || lho_suit || !hands[LeftHandOpp()].Suit(trump)) {
+        } else if (TrickEnding<pos>() || lho_suit || !hands[LeftHandOpp()].Suit(trump)) {
           // The lowest trump is guaranteed to win.
           ordered_cards.AddCard(my_trumps.Bottom());
           playable_cards.Remove(my_trumps.Bottom());
@@ -1707,9 +1761,10 @@ class Play {
     }
   }
 
+  template <int pos = -1>
   Cards GetPlayableCards() const {
     const Cards& hand = hands[seat_to_play];
-    if (TrickStarting()) return hand;
+    if (TrickStarting<pos>()) return hand;
 
     Cards suit_cards = hand.Suit(LeadSuit());
     if (suit_cards) return suit_cards;
@@ -1731,14 +1786,15 @@ class Play {
     return playable_cards;
   }
 
+  template <int pos = -1>
   void PlayCard(int card_to_play) {
     // remove played card from hand
     card_played = card_to_play;
     hands[seat_to_play].Remove(card_played);
 
     // who's winning?
-    if (TrickStarting()) trick->lead_suit = SuitOf(card_played);
-    if (TrickStarting() || WinOver(card_played, PreviousPlay().WinningCard())) {
+    if (TrickStarting<pos>()) trick->lead_suit = SuitOf(card_played);
+    if (TrickStarting<pos>() || WinOver(card_played, PreviousPlay().WinningCard())) {
       winning_play = depth;
     } else {
       winning_play = PreviousPlay().winning_play;
@@ -1750,8 +1806,9 @@ class Play {
     hands[seat_to_play].Add(card_played);
   }
 
+  template <int pos = -1>
   uint64_t BuildCutoffIndex(int beta) const {
-    if (TrickStarting()) {
+    if (TrickStarting<pos>()) {
       // 52 bits for my hand + 4 bits for partner's shape parity + 4 bits for NS tricks needed
       // in suit contracts (NT loses from splitting entries across MTD passes).
       uint64_t needed = trump == NOTRUMP ? 0 : beta - ns_tricks_won;
@@ -2009,10 +2066,14 @@ class Play {
     hands.Show();
   }
 
-  bool TrickStarting() const { return (depth & 3) == 0; }
-  bool SecondSeat() const { return (depth & 3) == 1; }
+  // Replay and probe calls use the dynamic position (-1).
+  template <int pos = -1>
+  bool TrickStarting() const { return (pos < 0 ? depth & 3 : pos) == 0; }
+  template <int pos = -1>
+  bool SecondSeat() const { return (pos < 0 ? depth & 3 : pos) == 1; }
   bool ThirdSeat() const { return (depth & 3) == 2; }
-  bool TrickEnding() const { return (depth & 3) == 3; }
+  template <int pos = -1>
+  bool TrickEnding() const { return (pos < 0 ? depth & 3 : pos) == 3; }
   bool NsToPlay() const { return IsNs(seat_to_play); }
   bool NsWon() const { return IsNs(WinningSeat()); }
   bool WinOver(int c1, int c2) const {
@@ -2052,7 +2113,8 @@ class Play {
 class MinMax {
  public:
   MinMax(const Hands& hands_in, int trump, int seat_to_play) : hands(hands_in) {
-    for (int i = 0; i < TOTAL_CARDS; ++i)
+    const int plays_needed = hands.num_tricks() * NUM_SEATS;
+    for (int i = 0; i < plays_needed; ++i)
       new (&plays[i]) Play(plays, tricks + i / 4, hands, trump, i, seat_to_play);
     if (options.stats_level) memset((void*)stats, 0, sizeof(stats));
   }
@@ -2137,8 +2199,8 @@ int MemoryEnhancedTestDriver(const std::function<int(int)>& search, int num_tric
 int GuessTricks(const Hands& hands, int trump) {
   if (options.guess_tricks >= 0) return std::min(options.guess_tricks, hands.num_tricks());
 
-  int ns_points = hands[NORTH].Points() + hands[SOUTH].Points();
-  int ew_points = hands[EAST].Points() + hands[WEST].Points();
+  int ns_points = hands[NORTH].Union(hands[SOUTH]).Points();
+  int ew_points = hands[EAST].Union(hands[WEST]).Points();
   if (trump == NOTRUMP) {
     if (ns_points * 2 < ew_points) return 0;
     if (ns_points < ew_points) return hands.num_tricks() / 2 + 1;
@@ -2309,6 +2371,13 @@ class PlaySequence {
     }
   }
 
+  // Keep the forced cards on the table across all zero-window searches.
+  int SolvePartial(int guess) {
+    auto& next = min_max.play(played_cards.size());
+    return MemoryEnhancedTestDriver([&next](int beta) { return next.Search(beta).first; },
+                                    num_tricks, guess);
+  }
+
   Position GetPosition() {
     auto& play = min_max.play(played_cards.size());
     Hands hands = play.hands;
@@ -2432,6 +2501,36 @@ void PreparePositionCache(const uint64_t masks[NUM_SEATS], int trump) {
   UsePositionCaches(hands, trump);
 }
 
+// With two tricks left there are at most two legal cards per player.
+// Finish the current trick by minimax, then score the forced last trick.
+static int TwoTricks(Hands& hands, int trump, int leader, int played,
+                     int lead_suit, int winner, int best_card,
+                     const std::vector<int>& partial) {
+  if (played == NUM_SEATS)
+    return IsNs(winner) + IsNs(LastTrickWinner(hands, winner, trump));
+  const int seat = (leader + played) % NUM_SEATS;
+  Cards legal = hands[seat];
+  if (played < int(partial.size()))
+    legal = Cards().Add(partial[played]);
+  else if (played && legal.Suit(lead_suit))
+    legal = legal.Suit(lead_suit);
+  const bool maximize = IsNs(seat);
+  int best = maximize ? 0 : 2;
+  for (int card : legal) {
+    const int suit = SuitOf(card);
+    const bool wins = !played || (suit == SuitOf(best_card) ? HigherRank(card, best_card)
+                                                             : suit == trump);
+    hands[seat].Remove(card);
+    const int score = TwoTricks(hands, trump, leader, played + 1,
+                                played ? lead_suit : suit, wins ? seat : winner,
+                                wins ? card : best_card, partial);
+    hands[seat].Add(card);
+    best = maximize ? std::max(best, score) : std::min(best, score);
+    if (best == (maximize ? 2 : 0)) break;
+  }
+  return best;
+}
+
 int SolvePosition(const uint64_t masks[NUM_SEATS], int trump, int lead_seat,
                   const std::vector<int>& partial_trick) {
   Hands hands;
@@ -2442,12 +2541,12 @@ int SolvePosition(const uint64_t masks[NUM_SEATS], int trump, int lead_seat,
   if (hands.num_tricks() == 1) {
     return IsNs(LastTrickWinner(hands, lead_seat, trump));
   }
+  if (hands.num_tricks() == 2 && !options.discard_suit_bottom)
+    return TwoTricks(hands, trump, lead_seat, 0, 0, 0, 0, partial_trick);
   UsePositionCaches(hands, trump);
   const int guess = GuessTricks(hands, trump);
   if (!partial_trick.empty()) {
-    // Force the last played card, then search once from the next actor.
-    std::vector<int> prefix(partial_trick.begin(), partial_trick.end() - 1);
-    return PlaySequence(hands, trump, lead_seat, prefix).SolvePlay(partial_trick.back(), guess);
+    return PlaySequence(hands, trump, lead_seat, partial_trick).SolvePartial(guess);
   }
   MinMax game(hands, trump, lead_seat);
   return MemoryEnhancedTestDriver([&game](int beta) { return game.Search(beta); },
