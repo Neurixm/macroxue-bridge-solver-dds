@@ -548,6 +548,8 @@ class Cache {
     occupied.clear();
   }
 
+  int Capacity() const { return size; }
+
   void ShowStatistics() const {
     printf("--- %s Statistics ---\n", cache_name);
     printf("lookups: %8d   probes: %8d (%.2f/lookup)         hits: %8d (%5.2f%%)\n", lookups,
@@ -2368,12 +2370,68 @@ Position GetPosition(const Deal& deal, int trump, int lead_seat,
   return PlaySequence(hands, trump, lead_seat, played_cards).GetPosition();
 }
 
+// Alpha-mu visits the same sampled deals in turn for every candidate card.
+// Keep one active cache pair and nine parked pairs for the usual ten worlds.
+// The caller serializes DDS access. Swap ownership, never copy cache entries.
+namespace {
+struct PositionCache {
+  Hands root;
+  int trump = -1;
+  bool discard = false;
+  Cache<ShapeEntry> bounds{"Common Bounds Cache", 10};
+  Cache<CutoffEntry> cutoffs{"Cut-off Cache", 13};
+
+  void Exchange() {
+    std::swap(root, cached_hands);
+    std::swap(trump, cached_trump);
+    std::swap(discard, cached_discard_suit_bottom);
+    std::swap(bounds, common_bounds_cache);
+    std::swap(cutoffs, cutoff_cache);
+    // A difficult deal can grow the tables far beyond their default sizes.
+    // Don't retain oversized allocations in each parked pair.
+    if (bounds.Capacity() > 16384 || cutoffs.Capacity() > 131072) {
+      bounds = Cache<ShapeEntry>("Common Bounds Cache", 10);
+      cutoffs = Cache<CutoffEntry>("Cut-off Cache", 13);
+      trump = -1;
+    }
+  }
+};
+
+void UsePositionCaches(const Hands& hands, int trump) {
+  // The bounds table already stores descendants of a single deal. Shape,
+  // leader and relative ranks identify trick-start bounds on *remaining*
+  // tricks; cutoff cards are legal-checked ordering hints. Require each
+  // surviving card to have its original owner, including cards on the table.
+  auto covers = [&](const Hands& root, int strain, bool discard) {
+    return strain == trump && discard == options.discard_suit_bottom && root.Include(hands);
+  };
+  if (covers(cached_hands, cached_trump, cached_discard_suit_bottom)) return;
+  // Tiny endings have little reusable work. Avoid both the scan and lazy
+  // initialization of the parked tables for endgame-only callers.
+  if (hands.num_tricks() <= 5) {
+    UseCaches(hands, trump);
+    return;
+  }
+  static PositionCache saved[9];
+  static unsigned next = 0;
+  for (auto& cache : saved) {
+    if (covers(cache.root, cache.trump, cache.discard)) {
+      cache.Exchange();
+      return;
+    }
+  }
+  saved[next].Exchange();
+  next = (next + 1) % 9;
+  UseCaches(hands, trump);
+}
+}  // namespace
+
 int SolvePosition(const uint64_t masks[NUM_SEATS], int trump, int lead_seat,
                   const std::vector<int>& partial_trick) {
   Hands hands;
   for (int seat = 0; seat < NUM_SEATS; ++seat) hands[seat] = Cards(masks[seat]);
   if (!hands.num_tricks()) return 0;
-  UseCaches(hands, trump);
+  UsePositionCaches(hands, trump);
   const int guess = GuessTricks(hands, trump);
   if (!partial_trick.empty()) {
     // Force the last played card, then search once from the next actor.
