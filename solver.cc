@@ -1192,6 +1192,18 @@ struct Stat {
   }
 } stats[TOTAL_CARDS];
 
+static int LastTrickWinner(const Hands& hands, int leader, int trump) {
+  int winner = leader;
+  for (int offset = 1; offset < NUM_SEATS; ++offset) {
+    const int seat = (leader + offset) % NUM_SEATS;
+    const int card = hands[seat].Top();
+    const int best = hands[winner].Top();
+    if (SuitOf(card) == SuitOf(best) ? HigherRank(card, best) : SuitOf(card) == trump)
+      winner = seat;
+  }
+  return winner;
+}
+
 class Play {
  public:
   Play() {}
@@ -1971,16 +1983,8 @@ class Play {
   }
 
   Result CollectLastTrick() const {
-    int winning_card = hands[seat_to_play].Top();
-    int winning_seat = seat_to_play;
-    for (int s = 1; s < NUM_SEATS; ++s) {
-      int seat = (seat_to_play + s) % NUM_SEATS;
-      int card_to_play = hands[seat].Top();
-      if (WinOver(card_to_play, winning_card)) {
-        winning_card = card_to_play;
-        winning_seat = seat;
-      }
-    }
+    const int winning_seat = LastTrickWinner(hands, seat_to_play, trump);
+    const int winning_card = hands[winning_seat].Top();
     Cards rank_winners;
     if (hands.all_cards().Suit(SuitOf(winning_card)).Size() > 1) rank_winners.Add(winning_card);
     return {ns_tricks_won + IsNs(winning_seat), rank_winners};
@@ -2406,12 +2410,8 @@ void UsePositionCaches(const Hands& hands, int trump) {
     return strain == trump && discard == options.discard_suit_bottom && root.Include(hands);
   };
   if (covers(cached_hands, cached_trump, cached_discard_suit_bottom)) return;
-  // Tiny endings have little reusable work. Avoid both the scan and lazy
-  // initialization of the parked tables for endgame-only callers.
-  if (hands.num_tricks() <= 5) {
-    UseCaches(hands, trump);
-    return;
-  }
+  // Even a short leaf may belong to a larger search. Clearing the active
+  // tables on a miss here would evict a sibling's reusable bounds.
   static PositionCache saved[9];
   static unsigned next = 0;
   for (auto& cache : saved) {
@@ -2437,6 +2437,11 @@ int SolvePosition(const uint64_t masks[NUM_SEATS], int trump, int lead_seat,
   Hands hands;
   for (int seat = 0; seat < NUM_SEATS; ++seat) hands[seat] = Cards(masks[seat]);
   if (!hands.num_tricks()) return 0;
+  // With one card per seat the entire trick is forced, including any
+  // partial trick restored to these masks. No search or cache is needed.
+  if (hands.num_tricks() == 1) {
+    return IsNs(LastTrickWinner(hands, lead_seat, trump));
+  }
   UsePositionCaches(hands, trump);
   const int guess = GuessTricks(hands, trump);
   if (!partial_trick.empty()) {
